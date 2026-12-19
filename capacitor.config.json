@@ -1,0 +1,9 @@
+{
+  "appId": "com.mohawel.converter",
+  "appName": "Mohawel",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true
+  }
+}
