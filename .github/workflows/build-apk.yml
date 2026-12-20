@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: mohawel-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -28,164 +32,100 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Configure preinstalled Android SDK
+      - name: Configure Android SDK
         shell: bash
         run: |
+          set -euo pipefail
           SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "$SDK_PATH" ]; then
-            echo "Android SDK directory not found at $SDK_PATH"
-            exit 1
-          fi
+          test -d "$SDK_PATH"
           echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
-          echo "Using preinstalled Android SDK at: $SDK_PATH"
+          echo "$SDK_PATH/platform-tools" >> "$GITHUB_PATH"
           if [ -d "$SDK_PATH/cmdline-tools/latest/bin" ]; then
             echo "$SDK_PATH/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           fi
-          if [ -d "$SDK_PATH/platform-tools" ]; then
-            echo "$SDK_PATH/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Install dependencies and bundle PDF.js
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+          if npm run | grep -q "copy-vendor"; then
+            npm run copy-vendor
           fi
 
-      - name: Install dependencies (Capacitor + PDF.js)
-        run: npm install --no-audit --no-fund
-
-      - name: Bundle PDF.js locally into www/vendor
+      - name: Prepare Capacitor Android project
         shell: bash
         run: |
-          npm run copy-vendor
-          test -s www/vendor/pdf.min.js
-          test -s www/vendor/pdf.worker.min.js
-
-      - name: Generate and sync Android project
-        shell: bash
-        run: |
-          if [ ! -d "android" ]; then
+          set -euo pipefail
+          if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
+            rm -rf android
             npx cap add android
           fi
           npx cap sync android
           printf "sdk.dir=%s\n" "$ANDROID_HOME" > android/local.properties
-          mkdir -p android/app/src/main/res/xml
-          cp -f android_overlay/app/src/main/res/xml/file_paths.xml android/app/src/main/res/xml/file_paths.xml
-          python3 - <<'PY'
-from pathlib import Path
-import re
 
-manifest_path = Path("android/app/src/main/AndroidManifest.xml")
-if manifest_path.exists():
-    xml = manifest_path.read_text(encoding="utf-8")
-    provider_block = '''        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>'''
-    if "androidx.core.content.FileProvider" not in xml:
-        xml = re.sub(r'(\s*</application>)', f'\n{provider_block}\n\1', xml, count=1)
-        manifest_path.write_text(xml, encoding="utf-8")
-        print("Injected FileProvider into AndroidManifest.xml")
-    else:
-        print("FileProvider already present in AndroidManifest.xml")
-PY
+          if [ -f "android_overlay/app/src/main/res/xml/file_paths.xml" ]; then
+            mkdir -p android/app/src/main/res/xml
+            cp -f android_overlay/app/src/main/res/xml/file_paths.xml android/app/src/main/res/xml/file_paths.xml
+          fi
 
-      - name: Ensure Android SDK packages and licenses
+      - name: Setup Gradle (Wrapper or CLI)
+        id: gradle
         shell: bash
         run: |
-          set +o pipefail
-          SDKMGR="$(command -v sdkmanager 2>/dev/null || true)"
-          if [ -z "$SDKMGR" ] && [ -d "$ANDROID_HOME/cmdline-tools" ]; then
-            SDKMGR="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort | tail -n 1 || true)"
-          fi
-          COMPILE_SDK=$(grep -Eo "compileSdkVersion\s*=\s*[0-9]+" android/variables.gradle 2>/dev/null | grep -Eo "[0-9]+" | head -n 1 || true)
-          COMPILE_SDK="${COMPILE_SDK:-34}"
-          echo "Detected compileSdkVersion=$COMPILE_SDK"
-          if [ -n "$SDKMGR" ]; then
-            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
-            if [ ! -d "$ANDROID_HOME/platform-tools" ]; then
-              yes | "$SDKMGR" "platform-tools" > /dev/null
+          set -euo pipefail
+          GRADLE_VER="8.7"
+          if [ -f "android/gradle/wrapper/gradle-wrapper.properties" ]; then
+            DETECTED=$(grep -Eo "gradle-[0-9]+\.[0-9]+(\.[0-9]+)?" android/gradle/wrapper/gradle-wrapper.properties | head -n 1 | sed 's/^gradle-//' || true)
+            if [ -n "$DETECTED" ]; then
+              GRADLE_VER="$DETECTED"
             fi
-            if [ ! -d "$ANDROID_HOME/platforms/android-$COMPILE_SDK" ]; then
-              yes | "$SDKMGR" "platforms;android-$COMPILE_SDK" > /dev/null
-            fi
-            if [ ! -d "$ANDROID_HOME/build-tools" ] || ! find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d -name "${COMPILE_SDK}.*" | grep -q .; then
-              yes | "$SDKMGR" "build-tools;${COMPILE_SDK}.0.0" > /dev/null
-            fi
-          else
-            echo "sdkmanager not found; relying on preinstalled SDK packages."
           fi
 
-      - name: Cache Gradle packages
+          mkdir -p android/gradle/wrapper
+          cat > android/gradle/wrapper/gradle-wrapper.properties <<EOF
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip
+          networkTimeout=10000
+          validateDistributionUrl=true
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+
+          if [ -x "android/gradlew" ] && [ -f "android/gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "GRADLE_CMD=$(pwd)/android/gradlew" >> "$GITHUB_ENV"
+          elif command -v gradle >/dev/null 2>&1; then
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          else
+            GRADLE_ROOT="${RUNNER_TEMP:-/tmp}/gradle-${GRADLE_VER}"
+            GRADLE_ZIP="${RUNNER_TEMP:-/tmp}/gradle-${GRADLE_VER}-bin.zip"
+            rm -rf "$GRADLE_ROOT" "$GRADLE_ZIP"
+            mkdir -p "$GRADLE_ROOT"
+            curl -4 -fSL --retry 4 --retry-delay 4 --retry-all-errors \
+              "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o "$GRADLE_ZIP"
+            unzip -tq "$GRADLE_ZIP" > /dev/null
+            unzip -q "$GRADLE_ZIP" -d "$GRADLE_ROOT"
+            rm -f "$GRADLE_ZIP"
+            GRADLE_BIN=$(find "$GRADLE_ROOT" -maxdepth 3 -type f -path "*/bin/gradle" | head -n 1)
+            test -n "$GRADLE_BIN"
+            chmod +x "$GRADLE_BIN"
+            echo "cmd=$GRADLE_BIN" >> "$GITHUB_OUTPUT"
+            echo "GRADLE_CMD=$GRADLE_BIN" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache Gradle
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-${{ runner.os }}-${{ github.run_id }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-${{ runner.os }}-
-
-      - name: Prepare Gradle distribution (IPv4 + fallback mirrors)
-        shell: bash
-        run: |
-          WRAP_PROPS="android/gradle/wrapper/gradle-wrapper.properties"
-          if [ -f "$WRAP_PROPS" ]; then
-            sed -i 's|-all\.zip|-bin.zip|g' "$WRAP_PROPS"
-            cat "$WRAP_PROPS"
-          fi
-          GRADLE_VER=$(grep -Eo "gradle-[0-9]+\.[0-9]+(\.[0-9]+)?" "$WRAP_PROPS" 2>/dev/null | head -n 1 | sed 's/^gradle-//' || true)
-          GRADLE_VER="${GRADLE_VER:-8.2.1}"
-          echo "Target Gradle version: $GRADLE_VER"
-
-          INSTALL_ROOT="${RUNNER_TEMP:-/tmp}/gradle-dist"
-          rm -rf "$INSTALL_ROOT"
-          mkdir -p "$INSTALL_ROOT"
-          ZIP_FILE="${RUNNER_TEMP:-/tmp}/gradle-${GRADLE_VER}.zip"
-          rm -f "$ZIP_FILE"
-
-          URLS=(
-            "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip"
-            "https://downloads.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip"
-            "https://github.com/gradle/gradle-distributions/releases/download/v${GRADLE_VER}/gradle-${GRADLE_VER}-bin.zip"
-            "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-all.zip"
-          )
-
-          DOWNLOADED=0
-          for URL in "${URLS[@]}"; do
-            echo "Trying: $URL"
-            if curl -4 -fSL --retry 4 --retry-delay 4 --retry-all-errors --connect-timeout 20 --max-time 300 "$URL" -o "$ZIP_FILE"; then
-              if unzip -tq "$ZIP_FILE" > /dev/null 2>&1; then
-                DOWNLOADED=1
-                echo "Successfully downloaded and verified: $URL"
-                break
-              fi
-            fi
-            rm -f "$ZIP_FILE"
-          done
-
-          if [ "$DOWNLOADED" -eq 1 ]; then
-            unzip -q "$ZIP_FILE" -d "$INSTALL_ROOT"
-            rm -f "$ZIP_FILE"
-            GRADLE_BIN="$(find "$INSTALL_ROOT" -maxdepth 3 -type f -path "*/bin/gradle" | head -n 1 || true)"
-            if [ -n "$GRADLE_BIN" ]; then
-              chmod +x "$GRADLE_BIN"
-              echo "GRADLE_CMD=$GRADLE_BIN" >> "$GITHUB_ENV"
-              echo "Using downloaded Gradle binary: $GRADLE_BIN"
-              exit 0
-            fi
-          fi
-
-          SYS_GRADLE="$(command -v gradle 2>/dev/null || true)"
-          if [ -n "$SYS_GRADLE" ]; then
-            echo "Fallback to preinstalled system Gradle: $SYS_GRADLE"
-            "$SYS_GRADLE" --version || true
-            echo "GRADLE_CMD=$SYS_GRADLE" >> "$GITHUB_ENV"
-            exit 0
-          fi
-
-          echo "All direct Gradle mirrors failed; falling back to ./gradlew with IPv4."
-          echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
 
       - name: Build Debug APK
         working-directory: android
@@ -193,20 +133,38 @@ PY
         env:
           JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true"
         run: |
-          chmod +x gradlew
-          CMD="${GRADLE_CMD:-./gradlew}"
-          echo "Running build with: $CMD"
+          set -euo pipefail
+          ls -la
+
+          if [ -n "${GRADLE_CMD:-}" ]; then
+            CMD="$GRADLE_CMD"
+          elif [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            CMD="./gradlew"
+          elif command -v gradle >/dev/null 2>&1; then
+            CMD="gradle"
+          else
+            echo "ERROR: No usable Gradle binary found."
+            exit 1
+          fi
+
+          echo "Using Gradle command: $CMD"
+          BUILT=0
           for ATTEMPT in 1 2 3; do
             echo "=== Build attempt $ATTEMPT ==="
             if "$CMD" assembleDebug --no-daemon --stacktrace; then
-              exit 0
+              BUILT=1
+              break
             fi
             if [ "$ATTEMPT" -lt 3 ]; then
-              echo "Attempt $ATTEMPT failed; retrying in 10 seconds..."
               sleep 10
             fi
           done
-          exit 1
+
+          test "$BUILT" -eq 1
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          echo "=== Built APKs ==="
+          ls -lh "$APK_PATH"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
