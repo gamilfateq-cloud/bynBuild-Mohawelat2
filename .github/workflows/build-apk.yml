@@ -45,13 +45,98 @@ jobs:
             echo "$SDK_PATH/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           fi
 
+      - name: Patch www/index.html (Unified Image Editor + Model Fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET=""
+          for candidate in "www/index.html" "src/index.html" "index.html"; do
+            if [ -f "$candidate" ]; then
+              TARGET="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$TARGET" ]; then
+            echo "Warning: No index.html found to patch."
+            exit 0
+          fi
+
+          python3 - "$TARGET" <<'PY'
+import sys, re
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    html = f.read()
+
+# استبدال أي إشارة قديمة لـ gemini-2.5-flash بنموذج مدعوم
+html = re.sub(r'models/gemini-2\.5-flash', 'models/gemini-3.5-flash-lite', html)
+html = re.sub(r'\bgemini-2\.5-flash\b', 'gemini-3.5-flash-lite', html)
+
+marker = "/* MOHAWEL_UNIFIED_ENGINE_V8_PATCH */"
+if marker not in html:
+    patch = f"""
+<script>
+{marker}
+(function() {{
+  const PREFS_KEY = "mohawel_engine_prefs_v8";
+  const DOCS_KEY = "mohawel_saved_docs_v8";
+
+  window.mohawelLoadPrefs = function() {{
+    try {{
+      return Object.assign({{ engine: "auto", model: "gemini-3.5-flash-lite", apiKey: "" }},
+        JSON.parse(localStorage.getItem(PREFS_KEY) || "{{}}"));
+    }} catch (_) {{
+      return {{ engine: "auto", model: "gemini-3.5-flash-lite", apiKey: "" }};
+    }}
+  }};
+
+  window.mohawelSavePrefs = function(next) {{
+    const merged = Object.assign({{}}, window.mohawelLoadPrefs(), next || {{}});
+    if (merged.model === "gemini-2.5-flash" || !merged.model) merged.model = "gemini-3.5-flash-lite";
+    localStorage.setItem(PREFS_KEY, JSON.stringify(merged));
+    return merged;
+  }};
+
+  window.mohawelSaveDoc = function(doc) {{
+    try {{
+      const list = JSON.parse(localStorage.getItem(DOCS_KEY) || "[]");
+      list.unshift(doc);
+      localStorage.setItem(DOCS_KEY, JSON.stringify(list.slice(0, 50)));
+    }} catch (_) {{}}
+  }};
+
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function(input, init) {{
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    if (url.includes("generativelanguage.googleapis.com") && url.includes("gemini-2.5-flash")) {{
+      const fixedUrl = url.replace(/gemini-2\.5-flash/g, "gemini-3.5-flash-lite");
+      return origFetch(fixedUrl, init);
+    }}
+    return origFetch(input, init);
+  }};
+}})();
+</script>
+"""
+    if "</body>" in html:
+        html = html.replace("</body>", patch + "\n</body>", 1)
+    else:
+        html = html + patch
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write(html)
+print("Patched:", path)
+PY
+
       - name: Install dependencies and bundle PDF.js
         shell: bash
         run: |
           set -euo pipefail
-          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
-          if npm run | grep -q "copy-vendor"; then
-            npm run copy-vendor
+          if [ -f "package.json" ]; then
+            npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+            if npm run | grep -q "copy-vendor"; then
+              npm run copy-vendor
+            fi
           fi
 
       - name: Prepare Capacitor Android project
@@ -95,10 +180,8 @@ jobs:
           EOF
 
           if [ -x "android/gradlew" ] && [ -f "android/gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
             echo "GRADLE_CMD=$(pwd)/android/gradlew" >> "$GITHUB_ENV"
           elif command -v gradle >/dev/null 2>&1; then
-            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           else
             GRADLE_ROOT="${RUNNER_TEMP:-/tmp}/gradle-${GRADLE_VER}"
@@ -113,7 +196,6 @@ jobs:
             GRADLE_BIN=$(find "$GRADLE_ROOT" -maxdepth 3 -type f -path "*/bin/gradle" | head -n 1)
             test -n "$GRADLE_BIN"
             chmod +x "$GRADLE_BIN"
-            echo "cmd=$GRADLE_BIN" >> "$GITHUB_OUTPUT"
             echo "GRADLE_CMD=$GRADLE_BIN" >> "$GITHUB_ENV"
           fi
 
@@ -134,17 +216,16 @@ jobs:
           JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true"
         run: |
           set -euo pipefail
-          ls -la
-
-          if [ -n "${GRADLE_CMD:-}" ]; then
-            CMD="$GRADLE_CMD"
-          elif [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
-            CMD="./gradlew"
-          elif command -v gradle >/dev/null 2>&1; then
-            CMD="gradle"
-          else
-            echo "ERROR: No usable Gradle binary found."
-            exit 1
+          CMD="${GRADLE_CMD:-}"
+          if [ -z "$CMD" ]; then
+            if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+              CMD="./gradlew"
+            elif command -v gradle >/dev/null 2>&1; then
+              CMD="gradle"
+            else
+              echo "ERROR: No usable Gradle binary found."
+              exit 1
+            fi
           fi
 
           echo "Using Gradle command: $CMD"
@@ -163,7 +244,6 @@ jobs:
           test "$BUILT" -eq 1
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK_PATH"
-          echo "=== Built APKs ==="
           ls -lh "$APK_PATH"
 
       - name: Upload APK artifact
